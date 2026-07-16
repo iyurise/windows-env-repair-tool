@@ -1,0 +1,10 @@
+backups/
+logs/
+dist/
+work/
+*.zip
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+

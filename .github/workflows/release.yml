@@ -1,0 +1,82 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Semantic version tag, for example v1.0.1'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Validate, package, and publish
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out source
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Resolve and validate version
+        id: version
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $version = if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') { $env:INPUT_VERSION } else { $env:REF_NAME }
+          if ($version -notmatch '^v\d+\.\d+\.\d+$') { throw "Invalid version: $version" }
+          $source = Get-Content -LiteralPath .\EnvironmentRepair.ps1 -Raw
+          $declared = [regex]::Match($source, '\$script:Version\s*=\s*''([^'']+)''').Groups[1].Value
+          if ($declared -ne $version.Substring(1)) { throw "Script version $declared does not match release $version." }
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Run safety tests
+        shell: powershell
+        run: .\scripts\Test-EnvironmentRepair.ps1
+
+      - name: Build ZIP and checksum
+        id: package
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $plainVersion = $env:VERSION.Substring(1)
+          $dist = Join-Path $PWD 'dist'
+          $staging = Join-Path $dist 'Environment-Repair-Tool'
+          New-Item -ItemType Directory -Path $staging -Force | Out-Null
+          Copy-Item .\EnvironmentRepair.ps1 $staging
+          Copy-Item '.\环境变量修复工具.bat' $staging
+          Copy-Item .\docs\USAGE.zh-CN.md (Join-Path $staging '使用说明.md')
+          $zip = Join-Path $dist "Windows-Environment-Repair-Tool-$env:VERSION.zip"
+          Compress-Archive -LiteralPath $staging -DestinationPath $zip -CompressionLevel Optimal -Force
+          $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+          $checksum = Join-Path $dist "Windows-Environment-Repair-Tool-$env:VERSION-SHA256.txt"
+          "$hash  $(Split-Path -Leaf $zip)" | Set-Content -LiteralPath $checksum -Encoding ascii
+          "zip=$zip" >> $env:GITHUB_OUTPUT
+          "checksum=$checksum" >> $env:GITHUB_OUTPUT
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          ZIP_PATH: ${{ steps.package.outputs.zip }}
+          CHECKSUM_PATH: ${{ steps.package.outputs.checksum }}
+        run: |
+          @"
+          Windows 环境变量修复工具 $env:VERSION
+
+          - 支持 Windows 10/11 和 Windows PowerShell 5.1
+          - 完全离线，修改前自动备份并支持恢复
+          - 下载 ZIP 后请使用附带的 SHA-256 文件校验完整性
+
+          完整变更记录请查看仓库中的 CHANGELOG.md。
+          "@ | Set-Content -LiteralPath .\release-notes.md -Encoding utf8
+          gh release create $env:VERSION $env:ZIP_PATH $env:CHECKSUM_PATH --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title "Windows Environment Repair Tool $env:VERSION" --notes-file .\release-notes.md --latest
